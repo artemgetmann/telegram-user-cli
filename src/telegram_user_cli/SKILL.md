@@ -17,6 +17,49 @@ Do not fall back to unbound defaults when a binding is missing or invalid. The b
 file holds path references only, never credential values. Commands shown below use
 the underlying CLI name; substitute the configured bound entrypoint when selected.
 
+## Choosing the account
+
+One machine can hold several accounts under names the owner chose. Every command
+runs as exactly one of them:
+
+- `telegram-user-bound <command>` is the default account.
+- `telegram-user-bound --account NAME <command>` is the named account. `--account`
+  must come first. An unknown name is an error; it never falls back to the default.
+- `telegram-user-bound --list-accounts` prints the configured names. It reads only
+  the bindings directory. Never search the disk for sessions or other accounts.
+
+Rules:
+
+1. If named accounts exist and the owner did not say which account, and it is not
+   obvious from their request, ask. The default account is not the answer to an
+   unclear request. Do not guess, and do not decide from which account "has the chat".
+   When `--list-accounts` shows no named accounts, the default account is the only one.
+2. Never try the same send, reply or other mutation on a second account because the
+   first failed or looked wrong. Report the failure and ask.
+3. Before the first write on an account in a task, run `status --json` on that same
+   account and check it is the identity the owner meant.
+4. Chat ids, message ids, topic anchors and read-back results belong to the account
+   that returned them. They are not evidence about another account; resolve the
+   chat again on the account you will write from.
+5. Keep the same `--account` on every command of one exchange, including the read-back.
+
+Adding an account, only when the owner asks (for example "add an account called NAME"):
+
+1. Run `telegram-user-bound --add-account NAME`. It writes one non-secret binding
+   file that reuses the default account's credential-file and lock references and
+   names a new, empty session path. It does not log in. If it refuses (name taken,
+   session path exists or is used by another account), report that; do not work
+   around it by editing, copying or moving binding or session files.
+2. Tell the owner the exact next step it prints (`next_step`): they run
+   `telegram-user-bound --account NAME login --phone NUMBER` in their own terminal
+   and type the Telegram code and any 2FA password at the prompts. If the printed
+   command differs from this example, the printed one is correct (it drops
+   `TELEGRAM_USER_BINDING` when that is set); relay it as is.
+3. Do not run that login yourself, and never ask for, read, store or relay a login
+   code or 2FA password. Wait for the owner to say login is done.
+4. Then run the `status_command` it printed (normally
+   `telegram-user-bound --account NAME status --json`), exactly as printed, to confirm.
+
 ## Workflow
 
 1. Run `telegram-user doctor` for local setup. `status` verifies actual authentication.

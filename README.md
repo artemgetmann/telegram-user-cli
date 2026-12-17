@@ -128,6 +128,44 @@ the existing CLI without a shell. `telegram-user-bound --help` needs no configur
 See [agent binding](docs/agent-binding.md). Existing `telegram-user` commands and
 defaults are unchanged. This source addition does not install or activate a binding.
 
+### Choosing the account
+
+`telegram-user-bound` can hold several accounts under names you choose. No flag means
+the default binding, exactly as before. A named account is one more non-secret binding
+file in `~/.config/telegram-user/bindings/NAME.json` (or under `$XDG_CONFIG_HOME`).
+
+```sh
+telegram-user-bound inbox --unread --limit 10               # default account
+telegram-user-bound --account NAME inbox --unread --limit 10
+telegram-user-bound --account NAME --check-binding           # config only
+telegram-user-bound --list-accounts                          # names and binding paths
+telegram-user-bound --add-account NAME                       # prepare a new account
+```
+
+`--account` must be the first argument. Names are 1-32 lowercase letters, digits or
+hyphens. An unknown name fails; nothing falls back to the default account. Using
+`--account` while `$TELEGRAM_USER_BINDING` is set is refused, because both select a binding.
+
+To add an account, tell your agent "add an account called NAME". It runs
+`--add-account NAME`, which writes only the new binding file: the same credential
+file and shared locks as the default account (by reference, nothing is copied) and a
+new session path, by default `~/.local/share/telegram-user/accounts/NAME/user.session`.
+`--session /absolute/new.session` picks another new path. It refuses to overwrite a
+binding or to use a session path that exists or belongs to another account. It never
+logs in. You then log in yourself, in your own terminal:
+
+```sh
+telegram-user-bound --account NAME login --phone '+15550000000'
+```
+
+Type the code and any 2FA password at the prompts; the agent never sees them.
+
+What the agent is told: ask when the account is unclear, never try the same send on
+two accounts, run `status --json` on the chosen account before the first write, and
+treat chat and message ids from one account as meaningless on another.
+To use a session that is already logged in under a name, place its binding file in
+the bindings directory by hand; `--add-account` is only for new, empty sessions.
+
 Give your agent the output of `telegram-user skill`, or the bundled
 [SKILL.md](src/telegram_user_cli/SKILL.md). The basic workflow is:
 resolve the intended recipient, read the relevant chat, prepare exact text in a file,
