@@ -229,19 +229,25 @@ def add_account(arguments: list[str]) -> int:
             raise AccountError("E_SESSION_EXISTS", "That session path already exists. --add-account only "
                                "prepares a new, not-yet-logged-in account; nothing was changed.")
 
-    # Checked twice: first so a refusal creates nothing (not even the bindings
-    # directory), then again under the lock, which is what makes it race-free.
-    refuse_if_taken()
+    # With no bindings directory yet there are no siblings to race with, so check
+    # first and let a refusal create nothing. Otherwise every check runs under the lock.
+    if not os.path.lexists(target.parent):
+        refuse_if_taken()
     with exclusive_additions(target.parent):
         refuse_if_taken()
+        # Publish atomically: readers see either no binding or a complete one,
+        # and link() refuses an existing name instead of overwriting it.
+        staged = target.with_name(f".{name}.{os.getpid()}.tmp")
+        descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            # Exclusive create: an existing name is never overwritten.
-            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(payload)
+            os.link(staged, target)
         except FileExistsError:
             raise AccountError("E_BINDING_EXISTS",
                                "That account already has a binding; nothing was changed.") from None
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(payload)
+        finally:
+            os.unlink(staged)
     # --account refuses to run while the environment selector is set, so the
     # follow-up commands must drop it for that one invocation.
     run = ("env -u TELEGRAM_USER_BINDING " if "TELEGRAM_USER_BINDING" in os.environ else "") \

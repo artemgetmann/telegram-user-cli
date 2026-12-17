@@ -633,6 +633,40 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(len(owners), 1)
         self.assertFalse((self.root / 'raced').exists())
 
+    def test_overlapping_adds_never_see_a_partial_binding(self):
+        env = dict(self.environment, PATH=os.environ.get('PATH', ''), PYTHONDONTWRITEBYTECODE='1',
+                   PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src'))
+        command = [sys.executable, '-m', 'telegram_user_cli.binding', '--add-account']
+        publish, seen = binding.os.link, {}
+
+        def paused_publish(staged, target):
+            # The first add has written its file but not published it. A second add for a
+            # different session starts now: it must wait, and must not misread anything.
+            seen['visible'] = sorted(path.name for path in self.bindings.glob('*.json'))
+            seen['listed'] = [name for name, _ in binding.configured_accounts()]
+            seen['other'] = subprocess.Popen([*command, 'second'], env=env, text=True,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                seen['other'].wait(timeout=1)
+            return publish(staged, target)
+
+        with patch.object(binding.os, 'link', side_effect=paused_publish):
+            code, out, err, _ = self.run_main(['--add-account', 'first'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual((seen['visible'], seen['listed']), (['work.json'], ['work']))
+        other_out, other_err = seen['other'].communicate(timeout=10)
+        self.assertEqual((seen['other'].returncode, other_err), (0, ''))
+        self.assertEqual(sorted(path.name for path in self.bindings.iterdir()),
+                         ['first.json', 'second.json', 'work.json'])  # no staging file left
+        # Unsynchronized: simultaneous adds with different sessions all succeed.
+        racers = [subprocess.Popen([*command, f'free-{i}'], env=env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) for i in range(8)]
+        for process in racers:
+            _, racer_err = process.communicate(timeout=20)
+            self.assertEqual((process.returncode, racer_err), (0, ''))
+        for path in self.bindings.glob('*.json'):
+            json.loads(path.read_text())
+
     def test_hand_placed_binding_adopts_an_existing_session_without_add(self):
         # Adoption path: an already logged-in session is selected by placing its binding file.
         session = Path(self.work['session'])

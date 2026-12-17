@@ -90,8 +90,9 @@ override rejection and exec path. Decisions:
   transport would rewrite, such as `/dir/.session`, or another spelling of one file,
   such as `x.session/` or `a/../x.session`, is refused, and existing bindings
   are compared by the path the transport would really use. The ownership check and
-  the write happen under an exclusive lock on the bindings directory, so two
-  concurrent adds cannot both claim one session. It creates no session, lock file
+  the write happen under an exclusive lock on the bindings directory, and the file
+  is published complete in one step, so two concurrent adds cannot both claim one
+  session or read each other half-written. It creates no session, lock file
   or data directory (the bindings directory only on success), reads no credential
   file, and never logs in.
 - Adopting an already logged-in session is an operator step: place a binding file
