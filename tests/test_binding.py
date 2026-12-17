@@ -522,6 +522,65 @@ class AccountTests(unittest.TestCase):
         (self.home / 'binding.json').unlink()
         self.assertIn('Default binding', self.refused(['--add-account', 'side'], 'E_BINDING_CONFIG'))
 
+    def test_add_checks_the_session_path_the_transport_would_really_use(self):
+        # The transport appends .session unless the final suffix is already .session.
+        hidden = self.root / 'odd' / '.session'
+        self.assertEqual(backend.resolve_session_path(str(hidden)).name, '.session.session')
+        self.refused(['--add-account', 'side', '--session', str(hidden)], 'E_BINDING_CONFIG')
+        # An existing binding written that way owns the rewritten path.
+        (self.bindings / 'odd.json').write_text(json.dumps(dict(self.work, session=str(hidden))))
+        self.refused(['--add-account', 'side', '--session', str(hidden) + '.session'],
+                     'E_SESSION_IN_USE')
+
+    def test_add_refuses_a_binding_that_would_exceed_the_size_limit(self):
+        default = dict(self.default, shared_locks=[])
+        while len(json.dumps(default)) < 16_100:  # compact form stays under the limit
+            default['shared_locks'].append(str(self.root / f'lock-{len(default["shared_locks"]):04}'))
+        raw = json.dumps(default)
+        self.assertLessEqual(len(raw), 16_384)  # the default itself is still loadable
+        (self.home / 'binding.json').write_text(raw)
+        self.assertEqual(self.run_main(['--check-binding'])[0], 0)
+        message = self.refused(['--add-account', 'side'], 'E_BINDING_CONFIG')
+        self.assertIn('16 KiB', message)
+        self.assertFalse((self.bindings / 'side.json').exists())
+
+    def test_concurrent_adds_cannot_both_claim_one_session(self):
+        import fcntl
+        session = str(self.root / 'contested' / 'user.session')
+        env = dict(self.environment, PATH=os.environ.get('PATH', ''), PYTHONDONTWRITEBYTECODE='1',
+                   PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src'))
+        command = [sys.executable, '-m', 'telegram_user_cli.binding', '--add-account']
+        # Deterministic interleaving: while another add holds the directory, this one
+        # must wait, and must see what that add published before deciding.
+        holder = os.open(self.bindings, os.O_RDONLY)
+        try:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            waiting = subprocess.Popen([*command, 'one', '--session', session], env=env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                waiting.wait(timeout=1)
+            self.assertFalse((self.bindings / 'one.json').exists())
+            (self.bindings / 'two.json').write_text(json.dumps(dict(self.work, session=session)))
+        finally:
+            os.close(holder)
+        out, err = waiting.communicate(timeout=10)
+        self.assertEqual((waiting.returncode, out), (2, ''))
+        self.assertEqual(json.loads(err)['error']['code'], 'E_SESSION_IN_USE')
+        self.assertFalse((self.bindings / 'one.json').exists())
+        # Unsynchronized race: many simultaneous adds for one session, exactly one winner.
+        raced = str(self.root / 'raced' / 'user.session')
+        racers = [subprocess.Popen([*command, f'racer-{i}', '--session', raced], env=env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) for i in range(8)]
+        results = [(process.communicate(timeout=20), process.returncode) for process in racers]
+        self.assertEqual(sorted(code for _, code in results), [0] + [2] * 7)
+        for (_, err), code in results:
+            if code:
+                self.assertEqual(json.loads(err)['error']['code'], 'E_SESSION_IN_USE')
+        owners = [path for path in self.bindings.glob('racer-*.json')
+                  if json.loads(path.read_text())['session'] == raced]
+        self.assertEqual(len(owners), 1)
+        self.assertFalse((self.root / 'raced').exists())
+
     def test_hand_placed_binding_adopts_an_existing_session_without_add(self):
         # Adoption path: an already logged-in session is selected by placing its binding file.
         session = Path(self.work['session'])

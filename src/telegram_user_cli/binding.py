@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,11 @@ import re
 import sys
 
 from . import __version__
+
+try:
+    import fcntl
+except ImportError:  # --add-account then refuses rather than racing
+    fcntl = None
 
 
 HELP = """Usage: telegram-user-bound [--account NAME] <command> [arguments]
@@ -148,8 +154,27 @@ def load_binding(path: Path | None = None) -> dict:
 
 
 def same_file_identity(path: str) -> str:
-    # Path arithmetic and symlink resolution only; the target is never opened.
+    # The file the transport would really use: it appends .session whenever the
+    # final suffix differs. Path arithmetic and symlink resolution only; never opened.
+    if Path(path).suffix != ".session":
+        path += ".session"
     return os.path.realpath(path).casefold()
+
+
+@contextmanager
+def exclusive_additions(directory: Path):
+    # One add at a time per bindings directory: the ownership scan and the
+    # publication of the new binding must not interleave with another add.
+    if fcntl is None:
+        raise AccountError("E_BINDING_CONFIG", "--add-account requires POSIX file locking; "
+                           "nothing was changed.")
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def add_account(arguments: list[str]) -> int:
@@ -170,34 +195,39 @@ def add_account(arguments: list[str]) -> int:
         data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
         session = str(data_home / "telegram-user" / "accounts" / name / "user.session")
     session = absolute_path(session)
-    if not session.endswith(".session"):
+    # Stricter than load_binding: reject names such as "/x/.session" that the
+    # transport would rewrite, so the path checked here is the path used later.
+    if Path(session).suffix != ".session":
         raise ValueError("Binding session must end in .session.")
-    if os.path.lexists(target):
-        raise AccountError("E_BINDING_EXISTS", "That account already has a binding; nothing was changed.")
-    taken = {same_file_identity(source["session"])}
-    for _, other in configured_accounts():
-        try:
-            taken.add(same_file_identity(load_binding(other)["session"]))
-        except (OSError, ValueError):
-            raise AccountError("E_BINDING_CONFIG", "Another account binding is unreadable or invalid, so "
-                               "session uniqueness cannot be proven; nothing was changed.") from None
-    if same_file_identity(session) in taken:
-        raise AccountError("E_SESSION_IN_USE", "That session path belongs to another binding. "
-                           "Each account needs its own session; nothing was changed.")
-    if os.path.lexists(session):
-        raise AccountError("E_SESSION_EXISTS", "That session path already exists. --add-account only "
-                           "prepares a new, not-yet-logged-in account; nothing was changed.")
     data = {"version": 1, "env_file": source["env_file"], "session": session,
             "shared_locks": source["shared_locks"]}
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        # Exclusive create: a concurrent add of the same name cannot be overwritten.
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        raise AccountError("E_BINDING_EXISTS",
-                           "That account already has a binding; nothing was changed.") from None
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(json.dumps(data, indent=2) + "\n")
+    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    if len(payload) > 16_384:
+        raise ValueError("Binding exceeds the 16 KiB configuration limit.")
+    with exclusive_additions(target.parent):
+        if os.path.lexists(target):
+            raise AccountError("E_BINDING_EXISTS", "That account already has a binding; nothing was changed.")
+        taken = {same_file_identity(source["session"])}
+        for _, other in configured_accounts():
+            try:
+                taken.add(same_file_identity(load_binding(other)["session"]))
+            except (OSError, ValueError):
+                raise AccountError("E_BINDING_CONFIG", "Another account binding is unreadable or invalid, so "
+                                   "session uniqueness cannot be proven; nothing was changed.") from None
+        if same_file_identity(session) in taken:
+            raise AccountError("E_SESSION_IN_USE", "That session path belongs to another binding. "
+                               "Each account needs its own session; nothing was changed.")
+        if os.path.lexists(session):
+            raise AccountError("E_SESSION_EXISTS", "That session path already exists. --add-account only "
+                               "prepares a new, not-yet-logged-in account; nothing was changed.")
+        try:
+            # Exclusive create: an existing name is never overwritten.
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            raise AccountError("E_BINDING_EXISTS",
+                               "That account already has a binding; nothing was changed.") from None
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
     print(json.dumps({
         "ok": True, "account": name, "binding_path": str(target), "binding": data,
         "per_session_lock": session + ".lock", "logged_in": False,

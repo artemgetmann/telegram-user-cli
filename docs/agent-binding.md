@@ -85,8 +85,14 @@ override rejection and exec path. Decisions:
   writing anything: existing binding (`E_BINDING_EXISTS`), session path used by the
   default or another named binding after symlink resolution and case folding
   (`E_SESSION_IN_USE`), session path that exists (`E_SESSION_EXISTS`), an invalid
-  path or an unreadable sibling binding (`E_BINDING_CONFIG`). It creates no session,
-  lock or data directory, reads no credential file, and never logs in.
+  path, a result over the 16 KiB limit, or an unreadable sibling binding
+  (`E_BINDING_CONFIG`). The session must have a real `.session` suffix; a name the
+  transport would rewrite, such as `/dir/.session`, is refused, and existing bindings
+  are compared by the path the transport would really use. The ownership check and
+  the write happen under an exclusive lock on the bindings directory, so two
+  concurrent adds cannot both claim one session. It creates no session, lock file
+  or data directory (only the bindings directory if absent), reads no credential
+  file, and never logs in.
 - Adopting an already logged-in session is an operator step: place a binding file
   that points at it in the bindings directory. `--add-account` deliberately cannot.
 
