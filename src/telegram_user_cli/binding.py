@@ -1,21 +1,38 @@
-"""One optional, non-secret account binding; delegates to the existing CLI via exec."""
+"""Non-secret account bindings (one default, optional named ones); delegates to the CLI via exec."""
 
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 from . import __version__
 
 
-HELP = """Usage: telegram-user-bound <command> [arguments]
-       telegram-user-bound --check-binding
+HELP = """Usage: telegram-user-bound [--account NAME] <command> [arguments]
+       telegram-user-bound [--account NAME] --check-binding
+       telegram-user-bound --list-accounts
+       telegram-user-bound --add-account NAME [--session /absolute/new.session]
 
 Runs the existing telegram-user CLI with one operator-selected binding.
 Configuration: $TELEGRAM_USER_BINDING (absolute JSON path), otherwise
 $XDG_CONFIG_HOME/telegram-user/binding.json, default ~/.config/telegram-user/binding.json.
+
+Named accounts: --account NAME must come first and selects only
+$XDG_CONFIG_HOME/telegram-user/bindings/NAME.json (same schema). Names are 1-32
+lowercase letters, digits or hyphens, starting and ending with a letter or digit.
+An unknown name fails; there is no fallback to the default binding. --account
+together with $TELEGRAM_USER_BINDING is refused. Without --account nothing changes.
+--list-accounts prints names and binding paths from that directory only; it opens
+no binding, credential, session or lock and never scans for sessions.
+--add-account writes only a new binding file: env_file and shared_locks by reference
+from the default binding, plus a new session path (default
+$XDG_DATA_HOME/telegram-user/accounts/NAME/user.session). It refuses an existing
+binding, an existing session path, or a session used by another binding. It never
+creates or copies a session, reads credential values, or logs in. Login is a human
+step: telegram-user-bound --account NAME login --phone NUMBER in their own terminal.
 
 Required non-secret JSON (version 1):
   {"version": 1, "env_file": "/private/account.env",
@@ -41,16 +58,54 @@ def fail(code: str, message: str) -> int:
     return 2
 
 
+ACCOUNT_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
+NAME_RULE = ("Account names are 1-32 lowercase letters, digits or hyphens, "
+             "starting and ending with a letter or digit.")
+
+
+class AccountError(Exception):
+    """A refusal with a fixed code; messages never contain configuration values."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "telegram-user"
+
+
 def config_path() -> Path:
     explicit = os.environ.get("TELEGRAM_USER_BINDING")
-    if explicit is not None:
-        path = Path(explicit)
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-        path = base / "telegram-user" / "binding.json"
+    path = Path(explicit) if explicit is not None else config_home() / "binding.json"
     if not path.is_absolute():
         raise ValueError("Binding configuration path must be absolute.")
     return path
+
+
+def bindings_directory() -> Path:
+    path = config_home() / "bindings"
+    if not path.is_absolute():
+        raise ValueError("Binding configuration path must be absolute.")
+    return path
+
+
+def account_path(name: str) -> Path:
+    # fullmatch: no separators, dots, uppercase, whitespace or trailing newline.
+    if not isinstance(name, str) or not ACCOUNT_NAME.fullmatch(name):
+        raise AccountError("E_BINDING_ACCOUNT", NAME_RULE)
+    return bindings_directory() / (name + ".json")
+
+
+def configured_accounts() -> list[tuple[str, Path]]:
+    # Directory entries only: no binding is opened and nothing else is scanned.
+    directory = bindings_directory()
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    return [(name[:-5], directory / name) for name in sorted(names)
+            if name.endswith(".json") and ACCOUNT_NAME.fullmatch(name[:-5])]
 
 
 def unique_object(pairs):
@@ -70,9 +125,9 @@ def absolute_path(value) -> str:
     return value
 
 
-def load_binding() -> dict:
+def load_binding(path: Path | None = None) -> dict:
     # Only this non-secret config is opened. No existence probes or reads of targets.
-    with config_path().open("rb") as stream:
+    with (path or config_path()).open("rb") as stream:
         raw = stream.read(16_385)
     if len(raw) > 16_384:
         raise ValueError("Binding exceeds the 16 KiB configuration limit.")
@@ -92,6 +147,68 @@ def load_binding() -> dict:
     return data
 
 
+def same_file_identity(path: str) -> str:
+    # Path arithmetic and symlink resolution only; the target is never opened.
+    return os.path.realpath(path).casefold()
+
+
+def add_account(arguments: list[str]) -> int:
+    usage = AccountError("E_USAGE", "Usage: telegram-user-bound --add-account NAME [--session PATH]")
+    values: dict[str, str] = {}
+    tokens = iter(arguments)
+    for token in tokens:
+        flag, separator, value = token.partition("=")
+        if flag not in ("--add-account", "--session") or flag in values:
+            raise usage
+        values[flag] = value if separator else next(tokens, None)
+        if values[flag] is None:
+            raise usage
+    name, session = values["--add-account"], values.get("--session")
+    target = account_path(name)
+    source = load_binding()  # the default binding: references only, no credential values
+    if session is None:
+        data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+        session = str(data_home / "telegram-user" / "accounts" / name / "user.session")
+    session = absolute_path(session)
+    if not session.endswith(".session"):
+        raise ValueError("Binding session must end in .session.")
+    if os.path.lexists(target):
+        raise AccountError("E_BINDING_EXISTS", "That account already has a binding; nothing was changed.")
+    taken = {same_file_identity(source["session"])}
+    for _, other in configured_accounts():
+        try:
+            taken.add(same_file_identity(load_binding(other)["session"]))
+        except (OSError, ValueError):
+            raise AccountError("E_BINDING_CONFIG", "Another account binding is unreadable or invalid, so "
+                               "session uniqueness cannot be proven; nothing was changed.") from None
+    if same_file_identity(session) in taken:
+        raise AccountError("E_SESSION_IN_USE", "That session path belongs to another binding. "
+                           "Each account needs its own session; nothing was changed.")
+    if os.path.lexists(session):
+        raise AccountError("E_SESSION_EXISTS", "That session path already exists. --add-account only "
+                           "prepares a new, not-yet-logged-in account; nothing was changed.")
+    data = {"version": 1, "env_file": source["env_file"], "session": session,
+            "shared_locks": source["shared_locks"]}
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        # Exclusive create: a concurrent add of the same name cannot be overwritten.
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise AccountError("E_BINDING_EXISTS",
+                           "That account already has a binding; nothing was changed.") from None
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(data, indent=2) + "\n")
+    print(json.dumps({
+        "ok": True, "account": name, "binding_path": str(target), "binding": data,
+        "per_session_lock": session + ".lock", "logged_in": False,
+        "next_step": ("Not logged in yet. The account owner runs this in their own terminal and types "
+                      "the Telegram code and any 2FA password at the prompts: "
+                      f"telegram-user-bound --account {name} login --phone <their number>. "
+                      "An agent must not run the login, or read or relay the code or password. "
+                      f"Afterwards verify with: telegram-user-bound --account {name} status --json")}))
+    return 0
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if not argv or argv in (["--help"], ["-h"]):
@@ -100,6 +217,37 @@ def main() -> int:
     if argv == ["--version"]:
         print(f"telegram-user-bound {__version__}")
         return 0
+    account = selected = None
+    try:
+        if argv == ["--list-accounts"]:
+            accounts = configured_accounts()
+            print(json.dumps({"ok": True, "directory": str(bindings_directory()),
+                              "accounts": [{"name": name, "binding_path": str(path)}
+                                           for name, path in accounts]}))
+            return 0
+        if argv[0].split("=", 1)[0] == "--add-account":
+            return add_account(argv)
+        if argv[0].split("=", 1)[0] == "--account":
+            # Leading position only, so later payload tokens are never reinterpreted.
+            account = argv[0][10:] if "=" in argv[0] else (argv[1] if len(argv) > 1 else "")
+            argv = argv[1:] if "=" in argv[0] else argv[2:]
+            selected = account_path(account)
+            if "TELEGRAM_USER_BINDING" in os.environ:
+                raise AccountError("E_BINDING_CONFLICT", "--account and $TELEGRAM_USER_BINDING both "
+                                   "select a binding; use exactly one. No operation was started.")
+            if not argv:
+                raise AccountError("E_USAGE", "Expected a command after --account NAME.")
+    except AccountError as error:
+        return fail(error.code, str(error))
+    except FileNotFoundError:
+        return fail("E_BINDING_CONFIG", "Default binding file not found; --add-account takes its "
+                    "env_file and shared_locks references from it. Nothing was changed.")
+    except (json.JSONDecodeError, UnicodeError):
+        return fail("E_BINDING_CONFIG", "Binding is not valid JSON; credential values do not belong in it.")
+    except ValueError as error:
+        return fail("E_BINDING_CONFIG", str(error))
+    except OSError:
+        return fail("E_BINDING_CONFIG", "Could not read or write binding configuration; no operation was started.")
     if argv != ["--check-binding"]:
         from .cli import build_parser, normalize_globals
 
@@ -112,8 +260,12 @@ def main() -> int:
         if args.env_file is not None or args.session is not None or args.lock is not None or args.shared_lock:
             return fail("E_BINDING_OVERRIDE", "Account/session/lock overrides are disabled; use telegram-user for explicit selectors.")
     try:
-        data = load_binding()
+        data = load_binding(selected)
     except FileNotFoundError:
+        if account is not None:
+            # The name passed strict validation, so echoing it reveals nothing else.
+            return fail("E_BINDING_ACCOUNT", f"No account named '{account}' is configured, and no other "
+                        "account was used. See --list-accounts, or --add-account to create it.")
         return fail("E_BINDING_CONFIG", "Binding file not found. Run telegram-user-bound --help for configuration.")
     except PermissionError:
         return fail("E_BINDING_CONFIG", "Binding file is not readable; ask its operator to check access.")
@@ -125,7 +277,9 @@ def main() -> int:
     except OSError:
         return fail("E_BINDING_CONFIG", "Could not read binding configuration; no operation was started.")
     if argv == ["--check-binding"]:
-        print(json.dumps({"ok": True, "binding": data, "per_session_lock": data["session"] + ".lock"}))
+        named = {} if account is None else {"account": account, "binding_path": str(selected)}
+        print(json.dumps({"ok": True, **named, "binding": data,
+                          "per_session_lock": data["session"] + ".lock"}))
         return 0
     prefix = ["--env-file", data["env_file"], "--session", data["session"],
               "--lock", data["session"] + ".lock"]

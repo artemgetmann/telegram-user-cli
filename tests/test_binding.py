@@ -277,5 +277,277 @@ class BindingTests(unittest.TestCase):
         self.assertLess(process.returncode, 0)
 
 
+class AccountTests(unittest.TestCase):
+    """Named accounts: temp config/data homes, no transport, session or lock files."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.home = self.root / 'config' / 'telegram-user'
+        self.bindings = self.home / 'bindings'
+        self.bindings.mkdir(parents=True)
+        self.default = self.binding('default')
+        (self.home / 'binding.json').write_text(json.dumps(self.default))
+        self.work = self.binding('work')
+        (self.bindings / 'work.json').write_text(json.dumps(self.work))
+        self.environment = {'HOME': str(self.root / 'home'),
+                            'XDG_CONFIG_HOME': str(self.root / 'config'),
+                            'XDG_DATA_HOME': str(self.root / 'data')}
+
+    def binding(self, label):
+        return {'version': 1, 'env_file': str(self.root / 'shared fixture.env'),
+                'session': str(self.root / 'sessions' / label / 'user.session'),
+                'shared_locks': [str(self.root / 'machine.lock'), str(self.root / 'legacy.lock')]}
+
+    def snapshot(self):
+        return {str(path.relative_to(self.root)): path.read_bytes() if path.is_file() else None
+                for path in sorted(self.root.rglob('*'))}
+
+    def run_main(self, argv, *, environment=None):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, environment or self.environment, clear=True), \
+                patch.object(sys, 'argv', ['telegram-user-bound', *argv]), \
+                patch.object(binding.os, 'execve') as execute, redirect_stdout(out), redirect_stderr(err):
+            code = binding.main()
+        return code, out.getvalue(), err.getvalue(), execute
+
+    def selectors(self, execute):
+        parsed = cli.build_parser().parse_args(cli.normalize_globals(execute.call_args.args[1][4:]))
+        return {'version': 1, 'env_file': parsed.env_file, 'session': parsed.session,
+                'shared_locks': parsed.shared_lock}, parsed
+
+    def refused(self, argv, code, *, environment=None):
+        before = self.snapshot()
+        status, out, err, execute = self.run_main(argv, environment=environment)
+        self.assertEqual((status, out), (2, ''), argv)
+        self.assertEqual(json.loads(err)['error']['code'], code, argv)
+        execute.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+        return json.loads(err)['error']['message']
+
+    def test_no_flag_keeps_the_default_binding_and_its_exact_child_command(self):
+        before = self.snapshot()
+        code, out, err, execute = self.run_main(['inbox', '--json'])
+        self.assertEqual((code, out, err), (0, '', ''))
+        self.assertEqual(execute.call_args.args[1][4:], [
+            '--env-file', self.default['env_file'], '--session', self.default['session'],
+            '--lock', self.default['session'] + '.lock',
+            '--shared-lock', self.default['shared_locks'][0],
+            '--shared-lock', self.default['shared_locks'][1], 'inbox', '--json'])
+        code, out, err, _ = self.run_main(['--check-binding'])
+        self.assertEqual(json.loads(out), {'ok': True, 'binding': self.default,
+                                           'per_session_lock': self.default['session'] + '.lock'})
+        # The environment selector still wins when no account is named.
+        other = self.root / 'explicit.json'
+        other.write_text(json.dumps(self.binding('explicit')))
+        env = dict(self.environment, TELEGRAM_USER_BINDING=str(other))
+        _, _, _, execute = self.run_main(['inbox'], environment=env)
+        self.assertEqual(self.selectors(execute)[0], self.binding('explicit'))
+        other.unlink()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_account_selects_only_its_named_binding(self):
+        for argv in (['--account', 'work', 'send', '--chat', 'fixture', '--message=--account'],
+                     ['--account=work', 'send', '--chat', 'fixture', '--message=--account']):
+            with self.subTest(argv=argv):
+                code, out, err, execute = self.run_main(argv)
+                self.assertEqual((code, out, err), (0, '', ''))
+                data, parsed = self.selectors(execute)
+                self.assertEqual(data, self.work)
+                self.assertEqual(parsed.lock, self.work['session'] + '.lock')
+                self.assertEqual(execute.call_args.args[1][-4:], argv[-4:])
+                self.assertNotIn('--account', execute.call_args.args[1][:-1])
+        code, out, err, execute = self.run_main(['--account', 'work', '--check-binding'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out), {
+            'ok': True, 'account': 'work', 'binding_path': str(self.bindings / 'work.json'),
+            'binding': self.work, 'per_session_lock': self.work['session'] + '.lock'})
+        execute.assert_not_called()
+        self.assertFalse((self.root / 'sessions').exists())
+
+    def test_unknown_account_fails_closed_without_falling_back_to_default(self):
+        for argv in (['--account', 'missing', 'inbox'], ['--account', 'missing', '--check-binding']):
+            message = self.refused(argv, 'E_BINDING_ACCOUNT')
+            self.assertIn("'missing'", message)
+            self.assertIn('no other account was used', message)
+
+    def test_invalid_account_names_never_reach_the_filesystem(self):
+        outside = self.root / 'config' / 'telegram-user' / 'binding.json'
+        self.assertTrue(outside.exists())
+        names = ['', '../binding', 'a/b', 'a.b', 'Work', 'work.json', '-work', 'work-', 'a b',
+                 'work\n', 'wörk', '.', '..', 'a' * 33, '/abs', 'a\\b', 'DO_NOT_ECHO']
+        for name in names:
+            with self.subTest(name=name):
+                for argv in (['--account', name, 'inbox'], ['--account=' + name, 'inbox'],
+                             ['--add-account', name]):
+                    message = self.refused(argv, 'E_BINDING_ACCOUNT')
+                    self.assertNotIn('DO_NOT_ECHO', message)
+        self.refused(['--account'], 'E_BINDING_ACCOUNT')
+        self.refused(['--account', 'work'], 'E_USAGE')
+
+    def test_account_with_environment_binding_is_refused(self):
+        for value in (str(self.home / 'binding.json'), str(self.bindings / 'work.json'), ''):
+            env = dict(self.environment, TELEGRAM_USER_BINDING=value)
+            for argv in (['--account', 'work', 'inbox'], ['--account', 'work', '--check-binding']):
+                self.refused(argv, 'E_BINDING_CONFLICT', environment=env)
+
+    def test_misplaced_or_abbreviated_account_flag_never_runs_the_default_account(self):
+        for argv in (['inbox', '--account', 'work'], ['inbox', '--account=work'],
+                     ['--acc', 'work', 'inbox'], ['--json', '--account', 'work', 'inbox'],
+                     ['--account', 'work', '--account', 'work', 'inbox'],
+                     ['--account', 'work', '--list-accounts'],
+                     ['--account', 'work', '--add-account', 'other'],
+                     ['--list-accounts', 'inbox'], ['inbox', '--list-accounts']):
+            self.refused(argv, 'E_USAGE')
+
+    def test_named_account_still_rejects_selector_overrides(self):
+        for argv in (['inbox', '--session', '/wrong.session'], ['--session=/wrong.session', 'inbox'],
+                     ['inbox', '--env-file=/wrong.env'], ['--sess', '/wrong.session', 'inbox'],
+                     ['inbox', '--lock', '/wrong.lock'], ['inbox', '--shared-lock=/extra.lock']):
+            self.refused(['--account', 'work', *argv], 'E_BINDING_OVERRIDE')
+
+    def test_invalid_named_binding_fails_like_the_default_one(self):
+        (self.bindings / 'work.json').write_text(json.dumps(dict(self.work, api_hash='DO_NOT_ECHO')))
+        self.assertNotIn('DO_NOT_ECHO', self.refused(['--account', 'work', 'inbox'], 'E_BINDING_CONFIG'))
+
+    def test_list_reads_directory_names_only(self):
+        (self.bindings / 'alpha-2.json').write_text('{not json, never opened')
+        (self.bindings / 'Bad.json').write_text('{}')
+        (self.bindings / 'notes.txt').write_text('ignored')
+        (self.bindings / 'dotted.name.json').write_text('{}')
+        before = self.snapshot()
+        with patch.object(binding, 'load_binding', side_effect=AssertionError('binding opened')), \
+                patch('builtins.open', side_effect=AssertionError('file opened')), \
+                patch.object(Path, 'open', side_effect=AssertionError('file opened')):
+            code, out, err, execute = self.run_main(['--list-accounts'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out), {
+            'ok': True, 'directory': str(self.bindings),
+            'accounts': [{'name': 'alpha-2', 'binding_path': str(self.bindings / 'alpha-2.json')},
+                         {'name': 'work', 'binding_path': str(self.bindings / 'work.json')}]})
+        execute.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+        # Works alongside the environment selector and with no bindings directory at all.
+        empty = dict(self.environment, XDG_CONFIG_HOME=str(self.root / 'absent'),
+                     TELEGRAM_USER_BINDING=str(self.home / 'binding.json'))
+        code, out, _, _ = self.run_main(['--list-accounts'], environment=empty)
+        self.assertEqual((code, json.loads(out)['accounts']), (0, []))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_add_writes_one_binding_by_reference_and_nothing_else(self):
+        Path(self.default['env_file']).write_text('TELEGRAM_API_HASH=DO_NOT_ECHO\n')
+        before = self.snapshot()
+        with patch.object(Path, 'read_text', side_effect=AssertionError('file content read')):
+            code, out, err, execute = self.run_main(['--add-account', 'side-2'])
+        self.assertEqual((code, err), (0, ''))
+        execute.assert_not_called()
+        result = json.loads(out)
+        session = str(self.root / 'data' / 'telegram-user' / 'accounts' / 'side-2' / 'user.session')
+        expected = dict(self.default, session=session)
+        created = self.bindings / 'side-2.json'
+        self.assertEqual(result['binding'], expected)
+        self.assertEqual(result['binding_path'], str(created))
+        self.assertEqual(result['per_session_lock'], session + '.lock')
+        self.assertIs(result['logged_in'], False)
+        self.assertIn('telegram-user-bound --account side-2 login --phone', result['next_step'])
+        self.assertIn('their own terminal', result['next_step'])
+        self.assertNotIn('DO_NOT_ECHO', out)
+        self.assertEqual(json.loads(created.read_text()), expected)
+        self.assertEqual(created.stat().st_mode & 0o777, 0o600)
+        after = self.snapshot()
+        self.assertEqual(after.pop(str(created.relative_to(self.root))), created.read_bytes())
+        self.assertEqual(after, before)  # no session, lock, data directory or other file appeared
+        # The new binding is immediately selectable and lists; a second add is refused.
+        _, _, _, execute = self.run_main(['--account', 'side-2', 'status', '--json'])
+        self.assertEqual(self.selectors(execute)[0], expected)
+        self.assertEqual([a['name'] for a in json.loads(self.run_main(['--list-accounts'])[1])['accounts']],
+                         ['side-2', 'work'])
+        self.refused(['--add-account', 'side-2'], 'E_BINDING_EXISTS')
+
+    def test_add_accepts_an_explicit_new_session_path(self):
+        session = str(self.root / 'elsewhere' / 'second.session')
+        for argv in (['--add-account', 'one', '--session', session + '1.session'],
+                     ['--add-account=two', '--session=' + session]):
+            code, out, _, _ = self.run_main(argv)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)['binding']['session'], argv[-1].split('=')[-1])
+        self.assertFalse((self.root / 'elsewhere').exists())
+
+    def test_add_takes_references_from_the_environment_selected_default(self):
+        other = self.root / 'explicit.json'
+        other.write_text(json.dumps(dict(self.binding('explicit'), shared_locks=[])))
+        env = dict(self.environment, TELEGRAM_USER_BINDING=str(other))
+        code, out, _, _ = self.run_main(['--add-account', 'side'], environment=env)
+        self.assertEqual((code, json.loads(out)['binding']['shared_locks']), (0, []))
+        self.refused(['--add-account', 'dup', '--session', self.binding('explicit')['session']],
+                     'E_SESSION_IN_USE', environment=env)
+
+    def test_add_refuses_existing_binding_without_overwriting(self):
+        self.refused(['--add-account', 'work'], 'E_BINDING_EXISTS')
+        self.refused(['--add-account', 'work', '--session', str(self.root / 'new.session')],
+                     'E_BINDING_EXISTS')
+        (self.bindings / 'link.json').symlink_to(self.root / 'dangling.json')
+        self.refused(['--add-account', 'link'], 'E_BINDING_EXISTS')
+
+    def test_add_refuses_sessions_that_exist_or_belong_to_another_binding(self):
+        default, work = self.default['session'], self.work['session']
+        for session in (default, work, work.upper().replace('.SESSION', '.session'),
+                        str(Path(work).parent / '..' / 'work' / 'user.session')):
+            self.refused(['--add-account', 'side', '--session', session], 'E_SESSION_IN_USE')
+        alias = self.root / 'alias'
+        alias.symlink_to(Path(work).parent, target_is_directory=True)
+        self.refused(['--add-account', 'side', '--session', str(alias / 'user.session')],
+                     'E_SESSION_IN_USE')
+        existing = self.root / 'data' / 'telegram-user' / 'accounts' / 'side' / 'user.session'
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b'FIXTURE SESSION BYTES')
+        self.refused(['--add-account', 'side'], 'E_SESSION_EXISTS')
+        self.refused(['--add-account', 'other', '--session', str(existing)], 'E_SESSION_EXISTS')
+        dangling = self.root / 'dangling.session'
+        dangling.symlink_to(self.root / 'nowhere.session')
+        self.refused(['--add-account', 'other', '--session', str(dangling)], 'E_SESSION_EXISTS')
+
+    def test_add_refuses_invalid_session_usage_and_unprovable_uniqueness(self):
+        for session in ('relative.session', str(self.root / 'no-suffix'), str(self.root / 'a\nb.session'), ''):
+            self.refused(['--add-account', 'side', '--session', session], 'E_BINDING_CONFIG')
+        for argv in (['--add-account'], ['--add-account', 'side', '--session'],
+                     ['--add-account', 'side', 'inbox'], ['--add-account', 'side', '--env-file', '/x.env'],
+                     ['--add-account', 'side', '--add-account', 'side'],
+                     ['--add-account', 'side', '--session', '/a.session', '--session', '/b.session']):
+            self.refused(argv, 'E_USAGE')
+        (self.bindings / 'broken.json').write_text('{DO_NOT_ECHO')
+        self.assertNotIn('DO_NOT_ECHO', self.refused(['--add-account', 'side'], 'E_BINDING_CONFIG'))
+        (self.bindings / 'broken.json').unlink()
+        (self.home / 'binding.json').unlink()
+        self.assertIn('Default binding', self.refused(['--add-account', 'side'], 'E_BINDING_CONFIG'))
+
+    def test_hand_placed_binding_adopts_an_existing_session_without_add(self):
+        # Adoption path: an already logged-in session is selected by placing its binding file.
+        session = Path(self.work['session'])
+        session.parent.mkdir(parents=True)
+        session.write_bytes(b'FIXTURE SESSION BYTES')
+        code, _, err, execute = self.run_main(['--account', 'work', 'status', '--json'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(self.selectors(execute)[0], self.work)
+        self.assertEqual(session.read_bytes(), b'FIXTURE SESSION BYTES')
+
+    def test_real_child_for_named_account_uses_only_its_binding(self):
+        Path(self.work['env_file']).write_text('TELEGRAM_API_ID=123\n')  # hash deliberately absent
+        env = dict(self.environment, PATH=os.environ.get('PATH', ''), PYTHONDONTWRITEBYTECODE='1',
+                   PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src'))
+        result = subprocess.run([sys.executable, '-m', 'telegram_user_cli.binding', '--account', 'work',
+                                 'doctor', '--json'], env=env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['state'], 'missing_credentials')
+        self.assertFalse((self.root / 'sessions').exists())
+
+    def test_bundled_skill_states_the_account_rules(self):
+        text = (Path(binding.__file__).parent / 'SKILL.md').read_text(encoding='utf-8')
+        for phrase in ('## Choosing the account', '--account', '--list-accounts', '--add-account',
+                       'status --json', 'ask', '2FA'):
+            self.assertIn(phrase, text)
+
+
 if __name__ == '__main__':
     unittest.main()

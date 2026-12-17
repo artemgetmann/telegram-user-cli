@@ -5,8 +5,8 @@ short form for agents using one operator-selected account. The existing `telegra
 interface is unchanged. This addition is source-only: no binding file, installation,
 skill, running service, account state or deployed caller is changed automatically.
 
-The wrapper has no named profiles, account discovery, auth management, daemon, or new
-transport. It validates one non-secret JSON file and command, then `exec`s the same
+The wrapper has no account discovery, auth management, daemon, or new transport.
+Named accounts are opt-in and described under "Named accounts" below. It validates one non-secret JSON file and command, then `exec`s the same
 Python interpreter with an explicit selected package root, pinned selectors, and the original
 argument tokens. The exec bootstrap replaces Python's implicit working-directory search
 entry with the loaded binding's package root; it does not rewrite `PYTHONPATH` or
@@ -56,6 +56,42 @@ environment is unchanged. Every other environment value is preserved, including 
 six existing runtime binding variables. Explicit primary `--lock SESSION.lock` and
 the original shared-lock list override ambient session/lock selectors. The existing
 backend still acquires its canonical per-session lock and every supplied shared lock.
+
+## Named accounts
+
+No flag selects the default binding above, unchanged. `--account NAME <command>`
+selects only `$XDG_CONFIG_HOME/telegram-user/bindings/NAME.json` (default
+`~/.config/telegram-user/bindings/NAME.json`), with the same schema, validation,
+override rejection and exec path. Decisions:
+
+- `--account` is recognized only as the first argument, so a later token or message
+  payload is never reinterpreted. Anywhere else it fails as `E_USAGE`.
+- Names match `[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?`. Anything else fails as
+  `E_BINDING_ACCOUNT` before any path is built. A valid but unconfigured name also
+  fails as `E_BINDING_ACCOUNT`. No other account is used.
+- `--account` with `$TELEGRAM_USER_BINDING` set (even empty) fails as
+  `E_BINDING_CONFLICT`. Two selectors for one command is an operator error, and
+  picking a winner silently could send from the wrong account.
+- `--account NAME --check-binding` adds `account` and `binding_path` to the output.
+  Without `--account` the output is unchanged.
+- `--list-accounts` lists `NAME.json` entries of the bindings directory with valid
+  names. It opens no file and looks nowhere else. The default binding is not listed.
+- `--add-account NAME [--session PATH]` reads the default binding (whatever no flag
+  selects, including `$TELEGRAM_USER_BINDING`) and every existing named binding, then
+  creates `bindings/NAME.json` exclusively with mode 0600. `env_file` and
+  `shared_locks` are the default binding's references, so accounts sharing locks run
+  one command at a time. The default session is
+  `$XDG_DATA_HOME/telegram-user/accounts/NAME/user.session`. Refusals, all without
+  writing anything: existing binding (`E_BINDING_EXISTS`), session path used by the
+  default or another named binding after symlink resolution and case folding
+  (`E_SESSION_IN_USE`), session path that exists (`E_SESSION_EXISTS`), an invalid
+  path or an unreadable sibling binding (`E_BINDING_CONFIG`). It creates no session,
+  lock or data directory, reads no credential file, and never logs in.
+- Adopting an already logged-in session is an operator step: place a binding file
+  that points at it in the bindings directory. `--add-account` deliberately cannot.
+
+Login remains a human step in the owner's terminal:
+`telegram-user-bound --account NAME login --phone NUMBER`.
 
 ## Proof and ergonomic acceptance
 
