@@ -451,6 +451,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(result['per_session_lock'], session + '.lock')
         self.assertIs(result['logged_in'], False)
         self.assertIn('telegram-user-bound --account side-2 login --phone', result['next_step'])
+        self.assertNotIn('env -u', result['next_step'])
         self.assertIn('their own terminal', result['next_step'])
         self.assertNotIn('DO_NOT_ECHO', out)
         self.assertEqual(json.loads(created.read_text()), expected)
@@ -472,7 +473,27 @@ class AccountTests(unittest.TestCase):
             code, out, _, _ = self.run_main(argv)
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out)['binding']['session'], argv[-1].split('=')[-1])
+            # Every successful add is immediately loadable.
+            name = argv[0].split('=')[-1] if '=' in argv[0] else argv[1]
+            code, checked, err, _ = self.run_main(['--account', name, '--check-binding'])
+            self.assertEqual((code, err), (0, ''))
+            self.assertEqual(json.loads(checked)['binding'], json.loads(out)['binding'])
         self.assertFalse((self.root / 'elsewhere').exists())
+
+    def test_add_refuses_other_spellings_of_a_session_file(self):
+        existing = self.root / 'held' / 'user.session'
+        existing.parent.mkdir()
+        existing.write_bytes(b'FIXTURE SESSION BYTES')
+        fresh = str(self.root / 'fresh' / 'user.session')
+        for session in (fresh + '/', fresh + '/.', fresh + '//', str(existing) + '/', str(existing) + '/.',
+                        str(self.root) + '/fresh/./user.session',
+                        str(self.root) + '/x/../fresh/user.session',
+                        str(Path(self.work['session']).parent) + '/../work/user.session',
+                        str(self.root) + '//fresh/user.session'):
+            with self.subTest(session=session):
+                message = self.refused(['--add-account', 'side', '--session', session], 'E_BINDING_CONFIG')
+                self.assertIn('normalized', message)
+        self.assertEqual(existing.read_bytes(), b'FIXTURE SESSION BYTES')
 
     def test_add_takes_references_from_the_environment_selected_default(self):
         other = self.root / 'explicit.json'
@@ -480,6 +501,19 @@ class AccountTests(unittest.TestCase):
         env = dict(self.environment, TELEGRAM_USER_BINDING=str(other))
         code, out, _, _ = self.run_main(['--add-account', 'side'], environment=env)
         self.assertEqual((code, json.loads(out)['binding']['shared_locks']), (0, []))
+        # The printed follow-up must work from this same environment: --account still
+        # refuses while the selector is set, so the commands drop it for one invocation.
+        step = json.loads(out)['next_step']
+        self.assertIn('env -u TELEGRAM_USER_BINDING telegram-user-bound --account side login --phone', step)
+        self.assertIn('env -u TELEGRAM_USER_BINDING telegram-user-bound --account side status --json', step)
+        self.refused(['--account', 'side', 'status', '--json'], 'E_BINDING_CONFLICT', environment=env)
+        shell_env = dict(env, PATH=os.environ.get('PATH', ''), PYTHONDONTWRITEBYTECODE='1',
+                         PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src'))
+        result = subprocess.run(['env', '-u', 'TELEGRAM_USER_BINDING', sys.executable, '-m',
+                                 'telegram_user_cli.binding', '--account', 'side', '--check-binding'],
+                                env=shell_env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['account'], 'side')
         self.refused(['--add-account', 'dup', '--session', self.binding('explicit')['session']],
                      'E_SESSION_IN_USE', environment=env)
 
@@ -492,8 +526,7 @@ class AccountTests(unittest.TestCase):
 
     def test_add_refuses_sessions_that_exist_or_belong_to_another_binding(self):
         default, work = self.default['session'], self.work['session']
-        for session in (default, work, work.upper().replace('.SESSION', '.session'),
-                        str(Path(work).parent / '..' / 'work' / 'user.session')):
+        for session in (default, work, work.upper().replace('.SESSION', '.session')):
             self.refused(['--add-account', 'side', '--session', session], 'E_SESSION_IN_USE')
         alias = self.root / 'alias'
         alias.symlink_to(Path(work).parent, target_is_directory=True)

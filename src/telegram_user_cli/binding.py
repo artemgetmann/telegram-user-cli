@@ -135,6 +135,10 @@ def load_binding(path: Path | None = None) -> dict:
     # Only this non-secret config is opened. No existence probes or reads of targets.
     with (path or config_path()).open("rb") as stream:
         raw = stream.read(16_385)
+    return parse_binding(raw)
+
+
+def parse_binding(raw: bytes) -> dict:
     if len(raw) > 16_384:
         raise ValueError("Binding exceeds the 16 KiB configuration limit.")
     data = json.loads(raw, object_pairs_hook=unique_object)
@@ -197,13 +201,17 @@ def add_account(arguments: list[str]) -> int:
     session = absolute_path(session)
     # Stricter than load_binding: reject names such as "/x/.session" that the
     # transport would rewrite, so the path checked here is the path used later.
-    if Path(session).suffix != ".session":
-        raise ValueError("Binding session must end in .session.")
+    # Other spellings of one file ("x.session/", "a/../x.session") are refused too:
+    # the string stored is exactly the string checked for ownership and existence.
+    if Path(session).suffix != ".session" or not session.endswith(".session") \
+            or session != os.path.normpath(session):
+        raise ValueError("New session must be a normalized absolute path ending in .session.")
     data = {"version": 1, "env_file": source["env_file"], "session": session,
             "shared_locks": source["shared_locks"]}
     payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-    if len(payload) > 16_384:
-        raise ValueError("Binding exceeds the 16 KiB configuration limit.")
+    # The exact bytes to be written must load: no successful add leaves an unusable binding.
+    if parse_binding(payload) != data:
+        raise ValueError("New binding would not load unchanged; nothing was changed.")
     with exclusive_additions(target.parent):
         if os.path.lexists(target):
             raise AccountError("E_BINDING_EXISTS", "That account already has a binding; nothing was changed.")
@@ -228,14 +236,18 @@ def add_account(arguments: list[str]) -> int:
                                "That account already has a binding; nothing was changed.") from None
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(payload)
+    # --account refuses to run while the environment selector is set, so the
+    # follow-up commands must drop it for that one invocation.
+    run = ("env -u TELEGRAM_USER_BINDING " if "TELEGRAM_USER_BINDING" in os.environ else "") \
+        + f"telegram-user-bound --account {name}"
     print(json.dumps({
         "ok": True, "account": name, "binding_path": str(target), "binding": data,
         "per_session_lock": session + ".lock", "logged_in": False,
         "next_step": ("Not logged in yet. The account owner runs this in their own terminal and types "
                       "the Telegram code and any 2FA password at the prompts: "
-                      f"telegram-user-bound --account {name} login --phone <their number>. "
+                      f"{run} login --phone <their number>. "
                       "An agent must not run the login, or read or relay the code or password. "
-                      f"Afterwards verify with: telegram-user-bound --account {name} status --json")}))
+                      f"Afterwards verify with: {run} status --json")}))
     return 0
 
 

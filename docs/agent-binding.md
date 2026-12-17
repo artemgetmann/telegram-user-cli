@@ -87,7 +87,8 @@ override rejection and exec path. Decisions:
   (`E_SESSION_IN_USE`), session path that exists (`E_SESSION_EXISTS`), an invalid
   path, a result over the 16 KiB limit, or an unreadable sibling binding
   (`E_BINDING_CONFIG`). The session must have a real `.session` suffix; a name the
-  transport would rewrite, such as `/dir/.session`, is refused, and existing bindings
+  transport would rewrite, such as `/dir/.session`, or another spelling of one file,
+  such as `x.session/` or `a/../x.session`, is refused, and existing bindings
   are compared by the path the transport would really use. The ownership check and
   the write happen under an exclusive lock on the bindings directory, so two
   concurrent adds cannot both claim one session. It creates no session, lock file
@@ -97,7 +98,9 @@ override rejection and exec path. Decisions:
   that points at it in the bindings directory. `--add-account` deliberately cannot.
 
 Login remains a human step in the owner's terminal:
-`telegram-user-bound --account NAME login --phone NUMBER`.
+`telegram-user-bound --account NAME login --phone NUMBER`. When `--add-account` ran
+with `$TELEGRAM_USER_BINDING` set, its printed follow-up commands start with
+`env -u TELEGRAM_USER_BINDING`, because `--account` still refuses while it is set.
 
 ## Proof and ergonomic acceptance
 
