@@ -452,6 +452,7 @@ class AccountTests(unittest.TestCase):
         self.assertIs(result['logged_in'], False)
         self.assertIn('telegram-user-bound --account side-2 login --phone', result['next_step'])
         self.assertNotIn('env -u', result['next_step'])
+        self.assertEqual(result['status_command'], 'telegram-user-bound --account side-2 status --json')
         self.assertIn('their own terminal', result['next_step'])
         self.assertNotIn('DO_NOT_ECHO', out)
         self.assertEqual(json.loads(created.read_text()), expected)
@@ -506,6 +507,10 @@ class AccountTests(unittest.TestCase):
         step = json.loads(out)['next_step']
         self.assertIn('env -u TELEGRAM_USER_BINDING telegram-user-bound --account side login --phone', step)
         self.assertIn('env -u TELEGRAM_USER_BINDING telegram-user-bound --account side status --json', step)
+        self.assertEqual(json.loads(out)['status_command'],
+                         'env -u TELEGRAM_USER_BINDING telegram-user-bound --account side status --json')
+        self.assertTrue(json.loads(out)['login_command'].startswith(
+            'env -u TELEGRAM_USER_BINDING telegram-user-bound --account side login --phone'))
         self.refused(['--account', 'side', 'status', '--json'], 'E_BINDING_CONFLICT', environment=env)
         shell_env = dict(env, PATH=os.environ.get('PATH', ''), PYTHONDONTWRITEBYTECODE='1',
                          PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src'))
@@ -554,6 +559,20 @@ class AccountTests(unittest.TestCase):
         (self.bindings / 'broken.json').unlink()
         (self.home / 'binding.json').unlink()
         self.assertIn('Default binding', self.refused(['--add-account', 'side'], 'E_BINDING_CONFIG'))
+
+    def test_first_add_refusals_do_not_create_the_bindings_directory(self):
+        (self.bindings / 'work.json').unlink()
+        self.bindings.rmdir()
+        existing = self.root / 'held' / 'user.session'
+        existing.parent.mkdir()
+        existing.write_bytes(b'FIXTURE SESSION BYTES')
+        self.refused(['--add-account', 'side', '--session', self.default['session']], 'E_SESSION_IN_USE')
+        self.refused(['--add-account', 'side', '--session', str(existing)], 'E_SESSION_EXISTS')
+        self.refused(['--add-account', 'side', '--session', 'relative.session'], 'E_BINDING_CONFIG')
+        self.assertFalse(self.bindings.exists())
+        code, out, _, _ = self.run_main(['--add-account', 'side'])  # a valid first add creates it
+        self.assertEqual(code, 0)
+        self.assertEqual(self.bindings.stat().st_mode & 0o777, 0o700)
 
     def test_add_checks_the_session_path_the_transport_would_really_use(self):
         # The transport appends .session unless the final suffix is already .session.

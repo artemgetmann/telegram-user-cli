@@ -92,14 +92,14 @@ override rejection and exec path. Decisions:
   are compared by the path the transport would really use. The ownership check and
   the write happen under an exclusive lock on the bindings directory, so two
   concurrent adds cannot both claim one session. It creates no session, lock file
-  or data directory (only the bindings directory if absent), reads no credential
+  or data directory (the bindings directory only on success), reads no credential
   file, and never logs in.
 - Adopting an already logged-in session is an operator step: place a binding file
   that points at it in the bindings directory. `--add-account` deliberately cannot.
 
 Login remains a human step in the owner's terminal:
 `telegram-user-bound --account NAME login --phone NUMBER`. When `--add-account` ran
-with `$TELEGRAM_USER_BINDING` set, its printed follow-up commands start with
+with `$TELEGRAM_USER_BINDING` set, its printed `login_command` and `status_command` start with
 `env -u TELEGRAM_USER_BINDING`, because `--account` still refuses while it is set.
 
 ## Proof and ergonomic acceptance

@@ -212,7 +212,7 @@ def add_account(arguments: list[str]) -> int:
     # The exact bytes to be written must load: no successful add leaves an unusable binding.
     if parse_binding(payload) != data:
         raise ValueError("New binding would not load unchanged; nothing was changed.")
-    with exclusive_additions(target.parent):
+    def refuse_if_taken():
         if os.path.lexists(target):
             raise AccountError("E_BINDING_EXISTS", "That account already has a binding; nothing was changed.")
         taken = {same_file_identity(source["session"])}
@@ -228,6 +228,12 @@ def add_account(arguments: list[str]) -> int:
         if os.path.lexists(session):
             raise AccountError("E_SESSION_EXISTS", "That session path already exists. --add-account only "
                                "prepares a new, not-yet-logged-in account; nothing was changed.")
+
+    # Checked twice: first so a refusal creates nothing (not even the bindings
+    # directory), then again under the lock, which is what makes it race-free.
+    refuse_if_taken()
+    with exclusive_additions(target.parent):
+        refuse_if_taken()
         try:
             # Exclusive create: an existing name is never overwritten.
             descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -243,6 +249,8 @@ def add_account(arguments: list[str]) -> int:
     print(json.dumps({
         "ok": True, "account": name, "binding_path": str(target), "binding": data,
         "per_session_lock": session + ".lock", "logged_in": False,
+        "login_command": f"{run} login --phone <their number>",
+        "status_command": f"{run} status --json",
         "next_step": ("Not logged in yet. The account owner runs this in their own terminal and types "
                       "the Telegram code and any 2FA password at the prompts: "
                       f"{run} login --phone <their number>. "

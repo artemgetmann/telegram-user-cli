@@ -57,7 +57,8 @@ Adding an account, only when the owner asks (for example "add an account called 
    `TELEGRAM_USER_BINDING` when that is set); relay it as is.
 3. Do not run that login yourself, and never ask for, read, store or relay a login
    code or 2FA password. Wait for the owner to say login is done.
-4. Then run `telegram-user-bound --account NAME status --json` to confirm.
+4. Then run the `status_command` it printed (normally
+   `telegram-user-bound --account NAME status --json`), exactly as printed, to confirm.
 
 ## Workflow
 
